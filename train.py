@@ -17,11 +17,51 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernels import get_kernel
-cap = torch.cuda.get_device_capability()
-# varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
-repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
-fa3 = get_kernel(repo).flash_attn_interface
+# AMD/ROCm port: Flash Attention 3 is NVIDIA-only (Hopper+). We use PyTorch's built-in
+# scaled_dot_product_attention (SDPA) instead. It's slightly slower than FA3 on NVIDIA
+# hardware but fully portable across CUDA, ROCm/HIP, MPS, and CPU.
+
+def _sdpa(q, k, v, causal=True, window_size=(-1, 0)):
+    """Drop-in replacement for fa3.flash_attn_func. q/k/v are (B, T, H, D)."""
+    B, T, H, D = q.shape
+    # SDPA expects (B, H, T, D); transpose in/out
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    w = window_size[0]
+    if w < 0 or w >= T:
+        # Full causal attention — fast path
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    else:
+        # Causal sliding-window: token i attends to j where i-w <= j <= i
+        rows = torch.arange(T, device=q.device).unsqueeze(1)  # (T, 1)
+        cols = torch.arange(T, device=q.device).unsqueeze(0)  # (1, T)
+        mask = (cols <= rows) & (cols >= rows - w)             # (T, T) bool
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    return out.transpose(1, 2)  # back to (B, T, H, D)
+
+# ---------------------------------------------------------------------------
+# Device auto-detection: prefers CUDA (covers both NVIDIA and AMD ROCm, since
+# PyTorch ROCm builds expose the CUDA API), falls back to CPU.
+# ---------------------------------------------------------------------------
+
+if torch.cuda.is_available():
+    device = torch.device("cuda")
+    device_type = "cuda"
+else:
+    device = torch.device("cpu")
+    device_type = "cpu"
+
+def _cuda_seed(seed):
+    if device_type == "cuda":
+        torch.cuda.manual_seed(seed)
+
+def _cuda_sync():
+    if device_type == "cuda":
+        torch.cuda.synchronize()
+
+def _cuda_max_memory_mb():
+    if device_type == "cuda":
+        return torch.cuda.max_memory_allocated() / 1024 / 1024
+    return 0.0
 
 from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
 
@@ -90,7 +130,7 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        y = _sdpa(q, k, v, causal=True, window_size=window_size)
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
@@ -456,10 +496,9 @@ DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
 
 t_start = time.time()
 torch.manual_seed(42)
-torch.cuda.manual_seed(42)
+_cuda_seed(42)
 torch.set_float32_matmul_precision("high")
-device = torch.device("cuda")
-autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16)
 H100_BF16_PEAK_FLOPS = 989.5e12
 
 tokenizer = Tokenizer.from_directory()
@@ -541,7 +580,7 @@ total_training_time = 0
 step = 0
 
 while True:
-    torch.cuda.synchronize()
+    _cuda_sync()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
@@ -571,7 +610,7 @@ while True:
         print("FAIL")
         exit(1)
 
-    torch.cuda.synchronize()
+    _cuda_sync()
     t1 = time.time()
     dt = t1 - t0
 
@@ -616,7 +655,7 @@ with autocast_ctx:
 t_end = time.time()
 startup_time = t_start_training - t_start
 steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / H100_BF16_PEAK_FLOPS if total_training_time > 0 else 0
-peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
+peak_vram_mb = _cuda_max_memory_mb()
 
 print("---")
 print(f"val_bpb:          {val_bpb:.6f}")

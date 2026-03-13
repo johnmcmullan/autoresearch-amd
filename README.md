@@ -80,6 +80,41 @@ Seeing as there seems to be a lot of interest in tinkering with autoresearch on 
 
 I think these would be the reasonable hyperparameters to play with. Ask your favorite coding agent for help and copy paste them this guide, as well as the full source code.
 
+## AMD / ROCm / Vulkan support
+
+This is the **AMD fork**, ported to run on AMD GPUs via PyTorch's ROCm backend. Tested on an **AMD Radeon RX 9070 XT** (gfx1201, RDNA 4, 16 GB VRAM).
+
+**Key change:** Flash Attention 3 (NVIDIA Hopper-only kernel) is replaced with PyTorch's built-in `F.scaled_dot_product_attention` (SDPA). SDPA is slightly slower than FA3 on NVIDIA hardware but is fully portable across CUDA, ROCm, MPS, and CPU. Sliding-window attention (the `S` layers in `SSSL`) is implemented via a boolean attention mask passed to SDPA.
+
+### Quick start (AMD)
+
+```bash
+# 1. Install ROCm 6.2+ and verify your GPU is detected
+rocm-smi
+
+# 2. Install uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 3. Install dependencies (pulls ROCm PyTorch wheel)
+uv sync
+
+# 4. Prepare data (one-time)
+uv run prepare.py
+
+# 5. Train
+uv run train.py
+```
+
+### RX 9070 XT (gfx1201 / RDNA 4) note
+
+RDNA 4 (gfx1200/gfx1201) support is new in ROCm 6.2+. If PyTorch reports that your GPU isn't found or falls back to CPU, try overriding the GFX version to RDNA 3:
+
+```bash
+HSA_OVERRIDE_GFX_VERSION=11.0.0 uv run train.py
+```
+
+This tells the ROCm runtime to treat your RDNA 4 GPU as RDNA 3 (gfx1100), which works for most workloads including this training setup.
+
 ## Notable forks
 
 - [miolini/autoresearch-macos](https://github.com/miolini/autoresearch-macos) (MacOS)
